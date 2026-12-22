@@ -1,0 +1,62 @@
+id,question,definition,answer,sql,interpretation,status
+Q01,Q01 • Delivered orders across all 16 weeks (after cleaning),Count of unique non-test DELIVERED orders across W1-W16.,delivered_orders=316981,"SELECT COUNT(*) AS delivered_orders
+FROM facts;",Each delivered order counts once. Refunds are linked to the original delivery.,Verified (SQL == Pandas)
+Q02,"Q02 • Net GMV (GMV minus refunds) by city since launch, ranked",Sum of (GMV - linked refund) by canonical city for W9-W16.,"city=Bengaluru, net_gmv=32123771.74 | city=Mumbai, net_gmv=29164027.49 | city=Gurugram, net_gmv=17017372.66 | city=Hyderabad, net_gmv=16815852.52","SELECT city, ROUND(SUM(gmv - refund_amount), 2) AS net_gmv
+FROM post
+GROUP BY city
+ORDER BY net_gmv DESC;","Bengaluru leads net GMV (33.8%), followed by Mumbai (30.7%), Gurugram (17.9%), and Hyderabad (17.7%).",Verified (SQL == Pandas)
+Q03,Q03 • Share of orders since launch that are night orders (%),"Night orders (00:00-03:59 IST) / total delivered orders, W9-W16.",night_share_pct=16.8904,"SELECT ROUND(100.0 * AVG(period = 'Night'), 4) AS night_share_pct
+FROM post;",About one in six deliveries since launch occurred between midnight and 4 AM IST.,Verified (SQL == Pandas)
+Q04,Q04 • Average order value (gross GMV) for night and day orders since launch,"Mean gross GMV of delivered orders by Night/Day, W9-W16.","period=Night, aov_inr=475.076 | period=Day, aov_inr=575.3008","SELECT period, ROUND(AVG(gmv), 4) AS aov_inr
+FROM post
+GROUP BY period
+ORDER BY period DESC;","Night baskets are ~INR 100 smaller than day baskets, reducing merchandise margin per delivery.",Verified (SQL == Pandas)
+Q05,Q05 • On-time delivery % (delivered <= promised minutes) since launch,Share of delivered orders with delivered_minutes <= promised_minutes.,"period=Night, on_time_pct=80.3122 | period=Day, on_time_pct=66.584","SELECT period, ROUND(100.0 * AVG(on_time), 4) AS on_time_pct
+FROM post
+GROUP BY period
+ORDER BY period DESC;",The night on-time rate was 13.73 percentage points higher. The data do not establish why.,Verified (SQL == Pandas)
+Q06,Q06 • Contribution margin per order (incl. store-nights with zero orders),Mean (22%*(GMV-discount)+fee - rider - packaging - allocated night store cost).,"period=Night, cm_per_order_inr=-21.5218 | period=Day, cm_per_order_inr=97.1743","SELECT
+    period,
+    ROUND(AVG(net_revenue - rider_cost - packaging_cost - direct_store_cost - idle_store_cost), 4) AS cm_per_order_inr
+FROM post
+GROUP BY period
+ORDER BY period DESC;",Night loses INR 21.52/order after fixed store costs (variable CM is +INR 48.71/order).,Verified (SQL == Pandas)
+Q07,Q07 • City with the most negative contribution margin per night order,"Lowest city mean full contribution margin per night order, W9-W16.","city=Hyderabad, cm_per_night_order_inr=-52.1431","SELECT city, ROUND(AVG(full_cm), 4) AS cm_per_night_order_inr
+FROM post
+WHERE period = 'Night'
+GROUP BY city
+ORDER BY cm_per_night_order_inr ASC
+LIMIT 1;",Hyderabad loses the most per night order due to low orders per store-night (22.6 vs ~47 breakeven).,Verified (SQL == Pandas)
+Q08,Q08 • Night repeat rate (% of night buyers with 2+ night orders since launch),Share of distinct night buyers (W9-W16) with >=2 night deliveries.,night_repeat_rate_pct=85.7159,"WITH buyers AS (
+    SELECT customer_id, COUNT(*) AS night_orders
+    FROM post
+    WHERE period = 'Night'
+    GROUP BY customer_id
+)
+SELECT ROUND(100.0 * AVG(night_orders >= 2), 4) AS night_repeat_rate_pct
+FROM buyers;","High repeat among night buyers shows strong engagement among adopters, though not causal habit proof.",Verified (SQL == Pandas)
+Q09,Q09 • Refund rate (refunded GMV as % of gross GMV) since launch,"Total refunded GMV / total gross GMV by period, W9-W16.","period=Night, refund_rate_pct=2.7188 | period=Day, refund_rate_pct=1.8104","SELECT period, ROUND(100.0 * SUM(refund_amount) / SUM(gmv), 4) AS refund_rate_pct
+FROM post
+GROUP BY period
+ORDER BY period DESC;","Night refund rate is ~0.91 pp higher than day, warranting a night-shift QA audit.",Verified (SQL == Pandas)
+Q10,Q10 • Duplicate order rows removed during cleaning,Raw row count minus unique order_id count.,duplicate_order_rows_removed=3702,"SELECT duplicates AS duplicate_order_rows_removed
+FROM audit;","Exact drop_duplicates() catches only 1,133; deduplicating by order_id catches all 3,702.",Verified (SQL == Pandas)
+Q11,Q11 • Raw rows with timestamps stamped in UTC (legacy_pos),Raw rows with source_system = 'legacy_pos' (ISO 'Z' UTC timestamps).,utc_raw_rows=102224,"SELECT utc AS utc_raw_rows
+FROM audit;","Skipping UTC conversion changes the day/night label for 15,820 raw delivered rows and 15,484 cleaned deliveries.",Verified (SQL == Pandas)
+Q12,Q12 • Experiment: night orders per assigned user and relative % lift,Night deliveries / assigned customers (ITT) in free_delivery vs control.,"free_delivery=0.746706, control=0.650129, lift_pct=14.855","WITH rates AS (
+    SELECT
+        post.experiment_group AS arm,
+        1.0 * COUNT(*) / arms.users AS orders_per_user
+    FROM post
+    JOIN arms ON post.experiment_group = arms.arm
+    WHERE period = 'Night'
+    GROUP BY post.experiment_group, arms.users
+)
+SELECT
+    ROUND(t.orders_per_user, 6) AS free_delivery,
+    ROUND(c.orders_per_user, 6) AS control,
+    ROUND(100.0 * (t.orders_per_user / c.orders_per_user - 1.0), 4) AS lift_pct
+FROM rates t
+CROSS JOIN rates c
+WHERE t.arm = 'free_delivery'
+  AND c.arm = 'control';",Orders per assigned user rose 14.855% over eight weeks. The estimated difference was near zero in week 16.,Verified (SQL == Pandas)
