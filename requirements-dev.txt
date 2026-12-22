@@ -1,0 +1,5 @@
+-r requirements.txt
+pytest>=8.0.0
+matplotlib>=3.8.0,<4.0
+nbconvert>=7.16.0
+ipykernel>=6.29.0
