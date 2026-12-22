@@ -1,0 +1,8 @@
+stage,rows,delta
+1. Raw orders.csv,340249,0
+2. After deduplicating by order_id,336547,-3702
+3. After removing test orders,335647,-900
+4. Excluding cancelled orders,326986,-8661
+5. Linking refund rows (-R) to deliveries,316981,-10005
+6. Post-launch delivered (W9-W16),173726,-143255
+7. Night Owl delivered (00:00-03:59 IST),29343,-144383
