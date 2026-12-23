@@ -1,0 +1,7 @@
+scenario,active_stores,orders,cm_total,cm_per_order
+Current Baseline (As-Is),16,29343,-631513.43,-21.52
+"Conservative (INR 25, 12 stores, -15% vol)",12,24942,4066.08,0.16
+"Base (INR 25, 12 stores, 0% vol change)",12,29343,277536.57,9.46
+"Optimistic (INR 25, 12 stores, -5% rider cost)",12,29343,362631.27,12.36
+"Sensitivity (a): Lift reversed (12 stores, INR 25)",12,27305,150938.17,5.53
+Sensitivity (b): Lift reversed + closed stores lost,12,22513,-146821.83,-6.52
