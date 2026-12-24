@@ -237,3 +237,152 @@ def test_ambiguous_unsupported_empty_and_reset(ctx):
     # Conversation reset clears context so "Why?" asks for clarification again
     r_after_reset = answer_query("Why?", facts, stores, summary, fc, customers=cust, exp=exp, context=None)
     assert r_after_reset["clarification"] is True
+
+
+@pytest.fixture
+def ask(ctx):
+    facts, stores, summary, fc, customers, exp = ctx
+
+    def query(question, previous=None, defaults=None):
+        return answer_query(question, facts, stores, summary, fc, customers=customers, exp=exp,
+                            context=previous and previous["context"], default_filters=defaults)
+    return query
+
+
+@pytest.mark.parametrize("question", [
+    "What if we remove the delivery fee?", "Remove the delivery fee.",
+    "Eliminate the delivery charge.", "Make delivery free.",
+    "Set the delivery fee to zero.", "Waive the delivery fee.", "Set delivery fee to ₹0.",
+])
+def test_zero_price(ask, question):
+    result = ask(question)
+    assert result["value"] == pytest.approx(-971238.43, abs=.01)
+    params = result["context"]["scenario_params"]
+    assert params["new_fee"] == params["demand_change_pct"] == 0
+    assert params["total_stores"] == 16
+    assert len(result["table"]) == 4
+
+
+def test_recovery_scope(ask, ctx):
+    rec = ask("Should we keep the delivery fee in Mumbai in Week 12?")
+    savings = ask("How much would we save?", rec)
+    assert rec["value"] == savings["value"] == 14375
+    assert "14,375" in savings["text"] and "122,650" not in savings["text"]
+    assert savings["context"]["scenario_params"]["total_stores"] == 16
+    assert savings["context"]["week_range"] == (12, 12)
+    assert ask("How much would we save since launch?", savings)["value"] == 122650
+    unsupported = ask("What if we remove the delivery fee?", savings)
+    assert unsupported["clarification"] and unsupported["value"] is None
+    assert "W9–W16" in unsupported["text"]
+    facts = ctx[0]
+    selected = facts[(facts.city == "Mumbai") & facts.is_night & (facts.week_num == 13)]
+    assert ask("What about Week 13?", savings)["value"] == (25 - selected.delivery_fee).sum()
+
+
+def test_date_store_hour_and_group(ask, ctx):
+    facts = ctx[0]
+    rows = facts[(facts.city == "Mumbai") & facts.order_date.between("2026-10-19", "2026-10-22")
+                 & facts.hour.isin([1, 2]) & (facts.experiment_group == "free_delivery")]
+    sid = rows.store_id.iloc[0]
+    expected = rows[rows.store_id == sid]
+    rec = ask(f"Should we keep the delivery fee for {sid} from 2026-10-19 to 2026-10-22 "
+              "between 1 AM and 3 AM in the treatment group?")
+    assert ask("How much would we save?", rec)["value"] == 25 * len(expected)
+    assert ask("What about the control group?", rec)["value"] == 0
+    defaults = dict(week_range=(12, 12), hours=[1, 2], store_id=sid, arm="free_delivery")
+    assert ask("What is the GMV?", defaults=defaults)["value"] == pytest.approx(
+        facts[(facts.week_num == 12) & (facts.store_id == sid) & facts.hour.isin([1, 2])
+              & (facts.experiment_group == "free_delivery")].gmv.sum())
+
+
+@pytest.mark.parametrize("name, label, significant", [
+    ("conversion", "Night conversion", False), ("AOV", "Night AOV", False),
+    ("order frequency", "Night orders / assigned", True),
+    ("variable contribution", "Night Variable CM / assigned user", True),
+    ("full contribution", "Night Full CM / assigned user", True),
+    ("full contribution per order", "Night Full CM / order", True),
+])
+def test_verified_effects(ask, ctx, name, label, significant):
+    row = next(r for r in ctx[2]["experiment_effects"] if r["metric"].startswith(label))
+    result = ask(f"Did free delivery significantly increase {name}?")
+    assert result["value"] == pytest.approx(row["diff"])
+    stat = result["context"]["last_statistical_result"]
+    assert stat["significant"] is significant
+    if row["diff"] < 0:
+        assert "decrease" in result["text"]
+    for key in ("ci_low", "ci_high"):
+        assert f"{row[key]:+.3f}" in result["text"]
+    if name == "conversion":
+        for token in ("21.18%", "21.53%", "+0.353", "-0.431", "+1.137", "0.377", "not statistically significant"):
+            assert token in result["text"]
+    follow = ask("Is it statistically significant?", result)
+    assert follow["value"] == pytest.approx(row["p_value"], abs=0)
+    assert ("not statistically significant" in follow["text"]) == (not significant)
+
+
+def test_metric_chain(ask, ctx):
+    facts = ctx[0]
+    r = ask("Mumbai night AOV Week 12")
+    for question in ("What about Week 13?", "What about daytime?", "What about the treatment group?",
+                     "What is the GMV?", "Why?"):
+        r = ask(question, r)
+    rows = facts[(facts.week_num == 13) & ~facts.is_night & (facts.experiment_group == "free_delivery")]
+    assert r["value"] == pytest.approx(rows[rows.city == "Mumbai"].gmv.sum())
+    cmp = ask("Compare it with Bengaluru.", r)
+    assert cmp["table"].set_index("city").value.to_dict() == pytest.approx(
+        rows[rows.city.isin(["Mumbai", "Bengaluru"])].groupby("city").gmv.sum().to_dict())
+
+
+def test_topic_reset_and_forecast(ask):
+    rec = ask("Should we keep the delivery fee?")
+    assert "unchanged" in ask("What are the limitations of your recommendation?", rec)["text"]
+    r = ask("What is the forecast for Mumbai for the next four weeks?", rec)
+    assert r["clarification"] and r["value"] is None and "company-wide" in r["text"]
+    assert "14,152" not in r["text"]
+    for key in ("recommendation", "scenario_params", "last_statistical_result"):
+        assert not r["context"][key]
+    assert all("forecast" in q.lower() for q in r["follow_ups"])
+    assert ask(r["follow_ups"][0], r)["value"] == pytest.approx(14152)
+    assert ask("Yes", r)["value"] == pytest.approx(14152)
+    assert ask("What about Mumbai?", ask("What is the forecast?"))["value"] is None
+
+
+def test_explicit_store_config_and_zero_survive_followups(ask):
+    closed = ask("What if we close four stores?")
+    free = ask("Make delivery free.", closed)
+    shocked = ask("What if demand decreases by 10%?", free)
+    for r in (free, shocked):
+        params = r["context"]["scenario_params"]
+        assert params["total_stores"] == 12
+        assert params["new_fee"] == 0
+        assert params["store_counts"] == closed["context"]["scenario_params"]["store_counts"]
+    assert shocked["context"]["scenario_params"]["demand_change_pct"] == -10
+    assert ask("What if we close 13 stores?", free)["clarification"]
+
+
+def test_significance_changes_with_metric_and_resets(ask, ctx):
+    conversion = ask("Did free delivery significantly increase conversion?")
+    frequency = ask("What about order frequency?", conversion)
+    verified = next(row for row in ctx[2]["experiment_effects"]
+                    if row["metric"] == "Night orders / assigned user")
+    assert ask("Is it statistically significant?", frequency)["value"] == verified["p_value"]
+    treatment = ask("What about the treatment group?", frequency)
+    assert treatment["value"] == pytest.approx(.74670585)
+    metric = ask("What is the GMV?", treatment)
+    assert not metric["context"]["last_statistical_result"]
+    assert ask("Is it statistically significant?", metric)["clarification"]
+
+
+@pytest.mark.parametrize("query", [
+    "Set delivery fee to -₹5", "What if we charge ₹-20?", "What if demand decreases by 101%?",
+    "What if we close 17 stores?", "What if we close 5 stores in Mumbai?",
+    "Orders 03:00 to 01:00", "Orders weeks 14-11", "Orders Week 0", "Night orders at 2 PM",
+    "What if demand drops 10% in Week 12 before launch?", "Orders in Mumbai for SBEN00",
+    "Orders from 2026-10-22 to 2026-10-19",
+    "What if demand drops 125 percent?", "What if there is a 110% decrease in demand?",
+    "What if we close twenty stores?", "Orders from 3 AM to 1 AM",
+])
+def test_reject_invalid_inputs(ask, query):
+    result = ask(query)
+    assert result["value"] is None
+    assert result["scope"] in ("conflict", "invalid")

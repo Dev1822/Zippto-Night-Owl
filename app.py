@@ -152,8 +152,16 @@ filter_label = " · ".join([
 ])
 active_flt_dict = {
     "cities": sel_cities,
+    "scope": "post" if min_w == 9 else "all",
+    "week_range": week_range if week_range != (min_w, 16) else None,
+    "store_id": None if sel_store == "All" else sel_store,
+    "arm": sel_groups[0] if len(sel_groups) == 1 else None,
+    "empty": not (sel_cities and sel_bands and sel_groups),
     "period": "Night" if sel_bands == ["00-04 (Night Owl)"] else None,
 }
+if len(sel_bands) < len(all_bands) and not active_flt_dict["period"]:
+    active_flt_dict["hours"] = sorted(facts.loc[facts.hour_band.isin(sel_bands), "hour"].unique().tolist())
+    active_flt_dict["hour_label"] = ", ".join(sel_bands)
 
 # Route pages
 if page == "Executive Overview":

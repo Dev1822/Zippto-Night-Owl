@@ -178,6 +178,9 @@ def _empty_context() -> dict[str, Any]:
         "store_id": None,
         "arm": None,
         "scope": None,
+        "hours": None,
+        "hour_label": None,
+        "date_range": None,
         "week_range": None,
         "period": None,
         "recommendation": None,
@@ -225,20 +228,20 @@ def _extract_closed_stores(ql: str) -> int | None:
     if m2:
         raw = m2.group(1)
         keep_n = 12 if raw == "twelve" else (int(raw) if raw.isdigit() else word_to_num[raw])
-        return max(0, 16 - keep_n)
+        return 16 - keep_n
     return None
 
 
-def _store_config_for_closures(n_close: int, cities: list[str] | None = None) -> dict[str, int]:
-    """Build store-count dict closing n_close stores, prioritizing lowest-density cities."""
-    cfg = dict(DEFAULT_16_STORES)
+def _store_config_for_closures(n_close: int, cities=None, available=None) -> dict[str, int]:
+    """Apply requested closures to the active configuration."""
+    cfg = dict(available or DEFAULT_16_STORES)
     order = cities if cities else ["Hyderabad", "Gurugram", "Mumbai", "Bengaluru"]
-    remaining = max(0, min(n_close, 16))
+    remaining = n_close
     # Close up to 2 per city first (matching base consolidation), then remaining
     for city in order:
         if remaining <= 0:
             break
-        cut = min(remaining, 2 if len(order) > 1 else cfg[city])
+        cut = min(remaining, cfg[city], 2 if len(order) > 1 else cfg[city])
         cfg[city] -= cut
         remaining -= cut
     if remaining > 0:
@@ -277,6 +280,11 @@ def _format_scope_summary(ctx: dict[str, Any]) -> str:
         parts.append("Weeks: W9–W16 (Post)")
     if ctx.get("period"):
         parts.append(f"Window: {ctx['period']}")
+    for key in ("store_id", "hour_label"):
+        if ctx.get(key):
+            parts.append(ctx[key])
+    if ctx.get("date_range"):
+        parts.append(" to ".join(ctx["date_range"]))
     if ctx.get("arm"):
         parts.append(f"Arm: {ctx['arm']}")
     if ctx.get("scenario_params"):
@@ -326,7 +334,8 @@ def _detect_unknown_cities(raw_q: str, ql: str, canon_cities: set[str], lookup: 
 
     # 1. Prepositional phrases: "in Surat", "for Ahmedabad", "of Jaipur"
     for m in re.finditer(r"\b(?:in|for|across|from|of)\s+([a-zA-Z]{3,})\b", raw_q):
-        candidates.append(m.group(1))
+        if m.group(1)[0].isupper() or re.search(r"\b(?:in|across|from)\s+$", raw_q[:m.start(1)]):
+            candidates.append(m.group(1))
 
     # 2. Possessive: "Surat's", "Jaipur's"
     for m in re.finditer(r"\b([a-zA-Z]{3,})'s\b", raw_q):
@@ -336,11 +345,11 @@ def _detect_unknown_cities(raw_q: str, ql: str, canon_cities: set[str], lookup: 
     for m in re.finditer(r"\bcompare\s+([a-zA-Z]{3,})\s+(?:and|vs\.?|versus|with)\s+([a-zA-Z]{3,})\b", raw_q, flags=re.I):
         candidates.extend([m.group(1), m.group(2)])
 
-    # 4. Capitalized non-initial tokens (strong signal for proper-noun city names like "London", "Xylopolis")
-    tokens = re.findall(r"\b[A-Za-z][a-z]{2,}\b", raw_q)
-    for i, tok in enumerate(tokens):
-        if i > 0 and tok[0].isupper():
-            candidates.append(tok)
+    # A proper name directly qualifying a metric, e.g. "Delhi night AOV".
+    for m in re.finditer(r"(?<= )([A-Z][a-z]{2,}) (?=night|daytime|orders|AOV|GMV)", raw_q):
+        candidates.append(m.group(1))
+    for m in re.finditer(r"\b(?:about|with)\s+([A-Z][a-z]{2,})\b", raw_q):
+        candidates.append(m.group(1))
 
     unknowns: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -350,6 +359,9 @@ def _detect_unknown_cities(raw_q: str, ql: str, canon_cities: set[str], lookup: 
     for cand in candidates:
         cl = cand.lower()
         if cl in seen or cl in known_lower or cl in NON_CITY_WORDS:
+            continue
+        if cl in {"your", "my", "our", "their", "this", "these", "its", "that",
+                  "which", "each", "any", "both", "next", "last", "between", "me"}:
             continue
         if re.match(r"^s[a-z]{3}\d{2}$", cl) or re.match(r"^w\d+$", cl):
             continue
@@ -438,12 +450,14 @@ def _parse_hour_filter(ql: str) -> tuple[list[int] | None, str | None, str | Non
     m_tr = re.search(r"\b(\d{1,2}):(\d{2})\s*(?:[-–—]|to)\s*(\d{1,2}):(\d{2})\b", ql)
     if m_tr:
         h1, h2 = int(m_tr.group(1)), int(m_tr.group(3))
+        if int(m_tr.group(2)) or int(m_tr.group(4)):
+            return None, None, "Only whole-hour ranges are available. Use a range such as 01:00–03:00."
         if h1 < 0 or h1 > 23 or h2 < 0 or h2 > 24 or h1 >= h2:
             return None, None, f"Invalid hour range ({m_tr.group(0)}). Start must be before end within 00:00–24:00."
         return list(range(h1, h2)), f"{h1:02d}:00–{h2:02d}:00", None
 
     # 5. Range in 12-hour format: "between 1 AM and 3 AM"
-    m_12r = re.search(r"\bbetween\s+(\d{1,2})\s*(am|pm)\s+and\s+(\d{1,2})\s*(am|pm)\b", ql)
+    m_12r = re.search(r"\b(\d{1,2})\s*(am|pm)\s*(?:and|to|[-–—])\s*(\d{1,2})\s*(am|pm)\b", ql)
     if m_12r:
         def _to24(h: int, ap: str) -> int:
             if ap == "am":
@@ -614,17 +628,25 @@ def _agg_table(df: pd.DataFrame, group_col: str, metric: str) -> pd.DataFrame:
 
 
 def _extract_fee_sim(ql: str) -> float | None:
-    if re.search(r"\b(?:restore|reinstate|bring back)\s+(?:the\s+)?(?:₹\s*25|25|delivery\s+fee)\b", ql):
-        return 25.0
-    m = re.search(r"(?:fee|charge|price|₹|inr|rs\.?)\s*(?:at|becomes|is|to|=|of|for)?\s*(?:₹|inr|rs\.?)?\s*(\d+(?:\.\d+)?)", ql)
+    if re.search(r"\b(?:remove|drop|waive|eliminate) (?:the )?(?:delivery )?fee\b|"
+                 r"\bmake delivery free\b|\bfee (?:to |is )?zero\b|"
+                 r"\bwhat if (?:we (?:offer|have) )?free delivery\b", ql):
+        return 0.0
+    m = re.search(r"(?:\bfee\b|\bcharge\b|\bprice\b|₹|\binr|\brs\.?)\s*(?:at|becomes?|is|to|=|of|for)?\s*"
+                  r"([-−]?)\s*(?:₹|inr|rs\.?)?\s*([-−]?\s*\d+(?:\.\d+)?)", ql)
     if m:
-        val = float(m.group(1))
-        if 0 <= val <= 100:
-            return val
+        amount = float(m[2].replace("−", "-").replace(" ", ""))
+        return -abs(amount) if m[1] else amount
+    if re.search(r"\b(?:restore|reinstate|bring back) (?:the )?delivery fee\b", ql):
+        return 25.0
     return None
 
 
 def _extract_demand_pct(ql: str) -> float | None:
+    ql = re.sub(r"\bpercent\b", "%", ql)
+    ql = re.sub(r"(\d+(?:\.\d+)?)\s*%\s+(?:demand (?:drop|decline|decrease)|(?:drop|decline|decrease) in demand)", r"demand down \1%", ql)
+    ql = re.sub(r"\b(?:decrease|reduce|cut|drop) demand\b", "demand decreases", ql)
+    ql = re.sub(r"\bdemand (?:is |by )?[-−]", "demand down ", ql)
     m = re.search(r"demand\s*(?:down|drop|drops|falls?|declines?|decreases?|reduced?|shrinks?)\s*(?:by\s*)?(\d+(?:\.\d+)?)\s*%", ql)
     if m:
         return -float(m.group(1))
@@ -647,12 +669,14 @@ def _classify_intent(ql: str, has_context: bool) -> str:
         return "follow_up"
     if re.search(r"\bhow\s+much\s+(?:would|could|can|will)\s+we\s+save\b|\bsavings\b", ql):
         return "follow_up" if has_context else "scenario"
-    if re.search(r"\bwhat\s+about\s+[a-z]+\??$|\band\s+[a-z]+\??$|\bhow\s+about\s+[a-z]+\??$", ql):
+    if re.search(r"^(?:(?:what|how)\s+about|and)\b", ql):
         return "follow_up"
     if re.search(r"\bcompare\s+(?:it|that|this)\s+with\b", ql):
         return "follow_up"
 
     # High-priority strategic & recommendation intents
+    if re.search(r"\bwhat (?:if|happens if)\b", ql):
+        return "scenario"
     if re.search(
         r"\bshould\s+(?:we|zippto|the\s+cfo)\b|\bwhat\s+should\s+(?:we|zippto|the\s+cfo)\s+do\b|"
         r"\bwhich\s+(?:cities|city)\s+should\s+we\s+prioritize\b|\bprioritize\b|"
@@ -662,6 +686,8 @@ def _classify_intent(ql: str, has_context: bool) -> str:
         ql,
     ):
         return "recommendation"
+    if _extract_fee_sim(ql) is not None:
+        return "scenario"
 
     # What-if scenario intents
     if (
@@ -797,6 +823,10 @@ def _compute_experiment_slice(
 
 def _build_followup_suggestions(ctx: dict[str, Any]) -> list[str]:
     topic = ctx.get("topic")
+    if topic == "forecast":
+        return ["Show the company-wide forecast", "What is the Week 17 forecast?"]
+    if topic == "metric":
+        return ["What about Week 13?", "What about daytime?", "What is the GMV?"]
     if topic == "delivery_fee":
         return [
             "Why?",
@@ -811,6 +841,8 @@ def _build_followup_suggestions(ctx: dict[str, Any]) -> list[str]:
             "What if we close four night stores?",
             "What happens if we restore the ₹25 fee?",
         ]
+    if topic == "experiment" and ctx.get("last_statistical_result"):
+        return ["Is it statistically significant?", "Why?", "Did free delivery significantly increase AOV?"]
     if topic in ("experiment", "halo", "habit"):
         return [
             "Is it statistically significant?",
@@ -827,7 +859,7 @@ def _build_followup_suggestions(ctx: dict[str, Any]) -> list[str]:
     if topic == "store_consolidation":
         return [
             "What if we close four night stores?",
-            "How much would we save?",
+            "What if we close four stores and demand drops by 10%?",
             "What about Gurugram?",
         ]
     if topic == "scenario":
@@ -865,7 +897,7 @@ def answer_query(
     mode = "rule-based (deterministic, offline)"
     prev_ctx = _copy_context(context)
     has_ctx = _has_meaningful_context(prev_ctx)
-    cur_ctx = _copy_context(context)
+    cur_ctx = _empty_context()
 
     if customers is None or exp is None:
         c_def, e_def = _load_master_tables()
@@ -958,7 +990,7 @@ def answer_query(
                 f"**Conflicting filters:** {hour_label} is outside the official Night delivery window (00:00–03:59 IST).",
                 "conflicting_filters", scope="conflict",
             )
-        if period == "Day" and all(h < 4 for h in hours):
+        if period == "Day" and any(h < 4 for h in hours):
             return _resp(
                 f"**Conflicting filters:** {hour_label} falls inside the official Night delivery window (00:00–03:59 IST), not Day.",
                 "conflicting_filters", scope="conflict",
@@ -970,6 +1002,98 @@ def answer_query(
     arm = _extract_arm(ql)
     explicit_scope = _extract_explicit_scope(ql)
     metric = _extract_metric(ql)
+
+    def _clarify(message: str, source: str = "clarification") -> dict[str, Any]:
+        return _resp(message, source, scope="invalid", intent="clarification",
+                     clarification=True, ctx_override=prev_ctx)
+
+    intent = _classify_intent(ql, has_ctx)
+    refinement = bool(re.match(r"^(?:(?:what|how) about|and)\b", ql))
+    comparing = bool(re.search(r"\b(?:compare|comparison|vs|versus|between|difference)\b", ql))
+    if re.search(r"\bweeks?\s*-\d|\b(?:weeks?|w)\s*\d{3,}", ql):
+        return _clarify("Choose a valid week from W1–W20.", "invalid_week")
+    if not comparing and (
+        len(set(re.findall(r"\bs[a-z]{3}\d{2}\b", ql))) > 1
+        or len(week_periods) > 1
+        or ("control" in ql and "treatment" in ql and "experiment" not in ql)
+        or (re.search(r"\bday(?:time)?\b", ql) and re.search(r"\bnight(?:time)?\b", ql)
+            and "night owl" not in ql and "halo" not in ql)
+        or (explicit_scope == "pre" and re.search(r"post[- ]launch|since launch|after launch", ql))
+    ):
+        return _clarify("Conflicting filters. Select one scope or ask for a comparison.", "conflicting_filters")
+
+    dates = re.findall(r"\b\d{4}-\d{1,2}-\d{1,2}\b", ql)
+    date_range = None
+    if dates:
+        try:
+            parsed = [pd.Timestamp(d).date().isoformat() for d in dates]
+        except ValueError:
+            return _clarify("Invalid calendar date. Use YYYY-MM-DD.", "invalid_date")
+        if len(parsed) > 2 or parsed[0] > parsed[-1]:
+            return _clarify("Select a single chronological date range.", "invalid_date")
+        date_range = (parsed[0], parsed[-1])
+
+    prior_topic = prev_ctx["topic"]
+    if prior_topic == "forecast" and re.fullmatch(r"(?:yes|show it|yes please)[.?!]*", ql):
+        intent = "forecast"
+        cities = sorted(canon_cities)
+    if refinement and has_ctx:
+        if prior_topic == "forecast":
+            intent = "forecast"
+        elif prior_topic == "scenario" and metric is None:
+            intent = "scenario"
+        elif prior_topic == "delivery_fee" and metric is None:
+            intent = "follow_up"
+        elif prior_topic in ("metric", "experiment") and (metric or prev_ctx["metric"]):
+            metric = metric or prev_ctx["metric"]
+            intent = "standard"
+
+    defaults = default_filters or {}
+    inherit = intent == "follow_up" or refinement or (
+        intent == "standard" and metric and prior_topic in ("metric", "delivery_fee", "scenario", "experiment")
+        and not re.search(r"\b(?:experiment|significant|significantly|did free delivery)\b", ql)
+    ) or (intent == "scenario" and prior_topic in ("scenario", "delivery_fee", "metric"))
+    prior = prev_ctx if inherit and prior_topic != "forecast" else {}
+    if defaults.get("empty"):
+        return _clarify("The dashboard selection is empty. Select filters with matching orders.")
+    if re.search(r"\b(?:all (?:four |4 )?cities|company[- ]wide)\b", ql):
+        cities = sorted(canon_cities)
+    if not cities and not store_id:
+        cities = list(prior.get("cities", defaults.get("cities")) or [])
+        store_id = prior.get("store_id", defaults.get("store_id"))
+    elif not store_id and cities == prior.get("cities"):
+        store_id = prior.get("store_id")
+    if "all stores" in ql:
+        store_id = None
+    if store_id:
+        store_city = stores.loc[stores.store_id.eq(store_id), "city"].iloc[0]
+        if cities and store_city not in cities:
+            return _clarify("The store is outside the selected city.", "conflicting_filters")
+        cities = [store_city]
+    if not week_periods and not explicit_scope and not date_range:
+        week_range = prior.get("week_range", defaults.get("week_range"))
+        date_range = prior.get("date_range")
+        if prior.get("scope") in ("pre", "post", "all"):
+            explicit_scope = prior["scope"]
+    if not period and hours is None and not re.search(r"\b(?:day|daytime) (?:vs|and|versus) night\b", ql):
+        period = prior.get("period", defaults.get("period"))
+        hours = prior.get("hours", defaults.get("hours"))
+        hour_label = prior.get("hour_label", defaults.get("hour_label"))
+    if intent in ("scenario", "recommendation") and "free delivery" in ql and "treatment" not in ql:
+        arm = None
+    if arm is None and not re.search(r"\b(?:both|control|treatment|all groups)\b", ql):
+        arm = prior.get("arm", defaults.get("arm"))
+    if date_range:
+        start, end = map(pd.Timestamp, date_range)
+        if start < delivered.order_date.min() or end > delivered.order_date.max():
+            return _clarify("The dates fall outside the historical dataset.", "invalid_date")
+        delivered = delivered[delivered.order_date.between(start, end)]
+        if not week_range and not explicit_scope:
+            explicit_scope = "all"
+        if week_range and not delivered.week_num.between(*week_range).any():
+            return _clarify("Dates and weeks do not overlap.", "conflicting_filters")
+    if week_range and week_range[0] <= 16 < week_range[1]:
+        return _clarify("Separate historical weeks from forecast weeks.", "invalid_week")
 
     # Validate week numbers
     for wlo, whi in week_periods:
@@ -986,12 +1110,12 @@ def answer_query(
             f"(pre-launch) or the **Nth week after launch (Week {8 + week_range[0]})**. Please clarify.",
             "ambiguous_filter", scope="ambiguous",
         )
-    if week_range is not None and explicit_scope == "pre" and week_range[0] >= 9:
+    if week_range is not None and explicit_scope == "pre" and week_range[1] >= 9:
         return _resp(
             f"**Contradictory filters:** Week {week_range[0]} is post-launch, which conflicts with 'before launch' (Weeks 1–8).",
             "conflicting_filters", scope="conflict",
         )
-    if week_range is not None and week_range[0] >= 17 and not re.search(r"\bforecast\b|\bpredict\b", ql):
+    if week_range is not None and week_range[0] >= 17 and intent != "forecast":
         return _resp(
             f"**No historical data for Week {week_range[0]}** — dataset history ends at Week 16 (22 Nov 2026). "
             "Weeks 17–20 are available only as **forecasts**.",
@@ -1008,11 +1132,12 @@ def answer_query(
     else:
         scope = "post"
 
-    if default_filters:
-        if not cities and default_filters.get("cities"):
-            cities = list(default_filters["cities"])
-        if period is None and default_filters.get("period") in ("Night", "Day"):
-            period = default_filters["period"]
+    cur_ctx.update(cities=cities, period=period, arm=arm, store_id=store_id,
+                   hours=hours, hour_label=hour_label, week_range=week_range,
+                   date_range=date_range, scope=scope)
+    if intent == "follow_up":
+        for key in ("topic", "metric", "last_subject", "scenario_params", "recommendation", "last_statistical_result"):
+            cur_ctx[key] = prev_ctx[key]
 
     scope_label = (
         (f"W{week_range[0]}" if week_range[0] == week_range[1] else f"W{week_range[0]}–W{week_range[1]}")
@@ -1020,6 +1145,7 @@ def answer_query(
         else {"pre": "Pre-launch (W1–W8)", "post": "Since launch (W9–W16)", "all": "All 16 weeks (W1–W16)"}[scope]
     )
     flt_desc = " · ".join(filter(None, [
+        " to ".join(date_range) if date_range else "",
         scope_label,
         ", ".join(cities) if cities else "All cities",
         store_id or "",
@@ -1028,26 +1154,8 @@ def answer_query(
         arm or "",
     ]))
 
-    # 2b. Intelligent intent routing & conversational memory
-    intent = _classify_intent(ql, has_ctx)
-
-    # Helper to resolve active cities/period/scope/week_range with explicit override > prev context > default
-    def _effective_filters(default_period: str = "Night") -> tuple[list[str], str, tuple[int, int] | None, str]:
-        eff_cities = cities if cities else list(prev_ctx.get("cities") or [])
-        eff_period = period if period is not None else (prev_ctx.get("period") or default_period)
-        if week_range is not None:
-            eff_wr = week_range
-            eff_scope = "week_range"
-        elif explicit_scope is not None:
-            eff_wr = None
-            eff_scope = explicit_scope
-        elif prev_ctx.get("week_range") is not None:
-            eff_wr = prev_ctx["week_range"]
-            eff_scope = "week_range"
-        else:
-            eff_wr = None
-            eff_scope = prev_ctx.get("scope") or "post"
-        return eff_cities, eff_period, eff_wr, eff_scope
+    def _effective_filters(default_period: str = "Night"):
+        return cities, period or default_period, week_range, scope
 
     def _run_sim(
         new_fee: float = 25.0,
@@ -1099,8 +1207,41 @@ def answer_query(
             c["store_id"] = store_id
         return c
 
-    # Reusable structured recommendation builders (all numbers computed live from existing data/results)
+    full_nights = (scope == "post" or week_range == (9, 16)) and not (
+        date_range or store_id or hours is not None or arm or period == "Day"
+    )
+    all_cities = not cities or set(cities) == canon_cities
+
+    def _fee_recovery(recommend: bool = False):
+        window = period or ("Day" if hours and min(hours) >= 4 else "Night")
+        rows = _apply_filters(delivered, scope, week_range, cities, store_id, hours, window, arm)
+        if rows.empty:
+            return _clarify("No orders match this fee recovery scope.", "empty_result")
+        recovery = float((25.0 - rows["delivery_fee"]).sum())
+        ctx = _sync_ctx(topic="delivery_fee", eff_period=window, eff_metric="fee_recovery",
+                        rec="Restore the ₹25 delivery fee.",
+                        scenario_params=dict(new_fee=25.0, total_stores=16,
+                                             store_counts=DEFAULT_16_STORES, demand_change_pct=0.0))
+        ctx["last_statistical_result"] = None
+        label = _format_scope_summary(ctx)
+        msg = ("**Restore the ₹25 delivery fee** based on the company-wide night experiment. "
+               "The selected orders show the mechanical fee change only.\n\n" if recommend else "")
+        msg += (f"**Incremental fee recovery for {label}** is **₹{recovery:,.2f}** "
+                f"({_fmt_lakh(recovery)}) across {len(rows):,} orders at unchanged demand. "
+                "Each order adds ₹25 less the fee already paid. Store counts stay unchanged.")
+        if all_cities and full_nights and not recommend:
+            base = summary["base_simulation"]
+            msg += (f"\n\nSeparate published 12-store benchmark, excluded from this estimate: "
+                    f"{_fmt_lakh(base['store_cost_savings'])} in store savings, "
+                    f"{_fmt_lakh(base['cm_improvement'])} combined with fee recovery.")
+        return _resp(msg, "data/processed/facts.csv", metric="fee_recovery", value=recovery,
+                     unit="INR", scope="recommendation" if recommend else "simulation",
+                     filters_used=label, calculation="SUM(25 - delivery_fee)",
+                     intent="recommendation" if recommend else "follow_up", ctx_override=ctx)
+
     def _answer_delivery_fee_rec(eff_cities: list[str], eff_wr: tuple[int, int] | None, eff_scope: str) -> dict[str, Any]:
+        if not full_nights or not all_cities:
+            return _fee_recovery(recommend=True)
         eff_freq = _get_experiment_effect(summary, "Night orders / assigned user")
         eff_vcm = _get_experiment_effect(summary, "Night Variable CM / assigned user")
         eff_conv = _get_experiment_effect(summary, "Night conversion")
@@ -1111,20 +1252,6 @@ def answer_query(
 
         sim16 = _run_sim(new_fee=25.0, store_counts=DEFAULT_16_STORES, demand_change_pct=0.0)
         s16 = sim16["summary"]
-        sim12 = _run_sim(new_fee=25.0, store_counts=TARGET_12_STORES, demand_change_pct=0.0)
-        s12 = sim12["summary"]
-
-        city_note = ""
-        if eff_cities:
-            cr = sim16["city_outcomes"][sim16["city_outcomes"]["city"].isin(eff_cities)]
-            fee_rec_c = float(cr["fee_delta_at_actual_vol"].sum())
-            cur_c = float(cr["current_cm_total"].sum())
-            sim_c = float(cr["simulated_cm_total"].sum())
-            city_note = (
-                f"\n- **{', '.join(eff_cities)} specifically (16-store baseline, unchanged volume):** "
-                f"Historical full CM **{_fmt_lakh(cur_c)}** → projected **{_fmt_lakh(sim_c)}** "
-                f"(incremental fee recovery **{_fmt_inr(fee_rec_c)}**)."
-            )
 
         ctx_new = _sync_ctx(
             topic="delivery_fee", eff_cities=eff_cities, eff_period="Night",
@@ -1157,9 +1284,7 @@ def answer_query(
             f"AOV diff: **{_fmt_inr(eff_aov['diff'], signed=True)}** (p = {format_p_value(eff_aov['p_value'])}, not significant)\n"
             f"- Weekly lift faded from **{w9_s}** in W9 to **{w16_s}** in W16\n"
             f"- **Fee recovery alone (conditional, unchanged volume):** **{_fmt_lakh(s16['recovered_fees_at_actual_vol'])}** "
-            f"(only waiver-group orders add new revenue; control already paid ₹25). Combined with consolidating 16→12 stores, "
-            f"projected 8-week CM moves from **{_fmt_lakh(s16['current_cm_total'])}** to **{_fmt_lakh(s12['simulated_cm_total'])}**."
-            f"{city_note}\n\n"
+            "(only waiver-group orders add new revenue; control already paid ₹25).\n\n"
             "**Assumptions & limitations:** Projections assume unchanged demand unless shocked; "
             "the experiment tested the fee waiver vs ₹25, not night delivery vs no night delivery. "
             "Statistical significance in order lift does **not** imply positive business value."
@@ -1273,10 +1398,15 @@ def answer_query(
         eff_scope: str,
         note_prefix: str = "",
     ) -> dict[str, Any]:
+        if not full_nights:
+            return _clarify("The simulator only supports the full eight-week period (W9–W16), "
+                            "night orders, all stores and both groups within each selected city. "
+                            "Would you like that full-period projection?", "simulation_scope")
         res = _run_sim(new_fee=new_fee, store_counts=store_counts, demand_change_pct=dem_pct)
         s = res["summary"]
         co = res["city_outcomes"]
         total_stores = int(s["total_active_stores"])
+        cur_ctx.update(recommendation=None, last_statistical_result=None)
         ctx_new = _sync_ctx(
             topic="scenario", eff_cities=eff_cities, eff_period="Night",
             eff_scope=eff_scope, eff_wr=eff_wr,
@@ -1297,9 +1427,9 @@ def answer_query(
 
         txt = (
             f"{note_prefix}**Conditional Projection — {scope_name}** "
-            f"(fee = **₹{new_fee:.0f}**, demand = **{dem_pct:+.0f}%**, **{total_stores}** total active night stores):\n\n"
+            f"(fee = **₹{new_fee:g}**, demand = **{dem_pct:+g}%**, **{total_stores}** total active night stores):\n\n"
             f"- **Historical actual CM (W9–W16):** **{_fmt_lakh(focus_cur)}**\n"
-            f"- **Projected 8-week CM:** **{_fmt_lakh(focus_sim)}** "
+            f"- **Projected 8-week CM:** **{_fmt_inr(focus_sim)}** "
             f"({_fmt_inr(focus_cpo, signed=True)}/order across ~**{focus_ord:,.0f}** orders; change: **{_fmt_lakh(focus_sim - focus_cur, signed=True)}**)\n"
             f"- **Incremental fee recovery at actual volume:** **{_fmt_inr(focus_fee_rec)}** "
             f"*(order-by-order `new_fee − actual_delivery_fee`, never double-counting control orders)*"
@@ -1389,7 +1519,70 @@ def answer_query(
             intent="customer_behaviour", ctx_override=ctx_new,
         )
 
-    # Dispatch high-priority intents BEFORE standard keyword metric matching
+    fee_input = _extract_fee_sim(ql)
+    demand_input = _extract_demand_pct(ql)
+    if (fee_input is not None and fee_input < 0) or re.search(r"[-−]\s*₹\s*\d|(?:fee|charge) (?:to )?(?:negative|minus)\b", ql):
+        return _clarify("Delivery fees cannot be negative.", "invalid_scenario")
+    if demand_input is not None and demand_input < -100:
+        return _clarify("Demand cannot decrease by more than 100%.", "invalid_scenario")
+    if intent == "scenario" and re.search(r"\b(?:close|shut|consolidate)\b.*\bstores?\b", ql) and _extract_closed_stores(ql) is None:
+        return _clarify("Specify the number of night stores to close using digits.", "invalid_scenario")
+    if intent == "scenario" and "demand" in ql and "%" in ql and demand_input is None:
+        return _clarify("Specify a demand increase or decrease and a percentage.", "invalid_scenario")
+    if "limitations" in ql and "recommendation" in ql:
+        return _resp("The experiment compared free delivery with ₹25 over eight weeks. "
+                     "It cannot establish long-term demand or the effect of launching night service. "
+                     "Fee recovery assumes unchanged orders. Store savings depend on avoidable shifts.",
+                     "results/summary.json", intent="follow_up", ctx_override=prev_ctx)
+
+    effect_names = {
+        "conversion": "Night conversion", "frequency": "Night orders / assigned user",
+        "aov": "Night AOV / order", "var_cm_user": "Night Variable CM / assigned user",
+        "full_cm_user": "Night Full CM / assigned user",
+        "var_cm_order": "Night Variable CM / order", "full_cm_order": "Night Full CM / order",
+    }
+    outcome = {"var_cm": "var_cm_user", "cm_per_order": "full_cm_user",
+               "total_cm": "full_cm_user", "experiment_lift_pct": "frequency",
+               "aov_comparison": "aov"}.get(metric, metric)
+    if outcome in ("var_cm_user", "full_cm_user") and re.search(r"(?:per|/) order", ql):
+        outcome = outcome.replace("_user", "_order")
+    significance = bool(re.search(r"\bsignifican(?:tly|t|ce)\b|\bp[- ]?value\b|confidence interval", ql))
+    causal = bool(re.search(r"\b(?:did|effect|impact|increase|improve|change|affect|reduce)\b", ql)
+                  and re.search(r"free delivery|experiment|treatment", ql))
+    if outcome in effect_names and (significance or causal or (
+        refinement and prior_topic == "experiment" and prev_ctx["last_statistical_result"]
+        and not re.search(r"\b(?:treatment|control)\b", ql)
+    )):
+        if not all_cities or period == "Day" or hours or store_id or date_range or (
+            week_range and week_range != (9, 16)
+        ) or explicit_scope in ("pre", "all"):
+            return _clarify("The verified test covers all cities, W9–W16 nights and both groups. "
+                            "Would you like that comparison?", "experiment_scope")
+        row = _get_experiment_effect(summary, effect_names[outcome])
+        if not row:
+            return _clarify("No verified test is available for this outcome.")
+        significant = row["p_value"] < 0.05
+        stat = dict(row, label=row["metric"], metric=outcome, significant=significant)
+        cur_ctx.update(topic="experiment", metric=outcome, period="Night", arm=None,
+                       last_statistical_result=stat)
+        direction = "increase" if row["diff"] > 0 else "decrease"
+        verdict = f"Statistically significant {direction}" if significant else "No — not statistically significant"
+        suffix = "%" if outcome == "conversion" else ""
+        unit = "percentage points" if suffix else ("orders/user" if outcome == "frequency" else "INR")
+        p = row["p_value"]
+        p_text = f"{p:.3f}" if p >= .001 else f"{p:.3g}"
+        return _resp(
+            f"**{verdict} at the 5% level** for {row['metric']} (W9–W16, all cities). "
+            f"Control {row['control']:.2f}{suffix}, treatment {row['treatment']:.2f}{suffix}. "
+            f"Difference {row['diff']:+.3f} {unit}, 95% CI [{row['ci_low']:+.3f}, "
+            f"{row['ci_high']:+.3f}] {unit}, p-value {p_text}. "
+            "Statistical significance alone does not establish profitability.",
+            "results/summary.json", metric=outcome, value=row["diff"], unit=unit,
+            scope="experiment", filters_used=_format_scope_summary(cur_ctx),
+            calculation=row["method"], intent="experiment")
+    if significance and not metric:
+        intent = "follow_up"
+
     if intent == "follow_up":
         if not has_ctx:
             return _resp(
@@ -1399,6 +1592,15 @@ def answer_query(
             )
 
         eff_cities, eff_period, eff_wr, eff_scope = _effective_filters(prev_ctx.get("period") or "Night")
+
+        if prior_topic == "experiment" and prev_ctx["last_statistical_result"] and re.search(r"\b(?:why|simpler|explain)\b", ql):
+            sr = prev_ctx["last_statistical_result"]
+            relation = "below" if sr["significant"] else "at or above"
+            return _resp(f"For {sr['label']}, the p-value ({format_p_value(sr['p_value'])}) is "
+                         f"{relation} the 5% threshold. The test measures evidence of a difference. "
+                         "Profitability also depends on margins and costs.", "results/summary.json",
+                         scope="experiment", filters_used=_format_scope_summary(prev_ctx),
+                         intent="follow_up", ctx_override=prev_ctx)
 
         # 1) "Explain that in simpler terms."
         if re.search(r"\bsimpler\b|\bsimple\b|\bsimplify\b", ql):
@@ -1429,7 +1631,7 @@ def answer_query(
                          filters_used=_format_scope_summary(prev_ctx), intent="follow_up", ctx_override=prev_ctx)
 
         # 2) "Is it statistically significant?"
-        if re.search(r"\bstatistically\s+significant\b", ql):
+        if significance:
             sr = prev_ctx.get("last_statistical_result")
             if sr and sr.get("p_value") is not None:
                 sig_word = "Yes — statistically significant" if sr["significant"] else "No — not statistically significant"
@@ -1451,55 +1653,22 @@ def answer_query(
 
         # 3) "How much would we save?"
         if re.search(r"\bhow\s+much\s+(?:would|could|can|will)\s+we\s+save\b|\bsavings\b", ql):
-            sim16 = _run_sim(new_fee=25.0, store_counts=DEFAULT_16_STORES, demand_change_pct=0.0)
-            sim12 = _run_sim(new_fee=25.0, store_counts=TARGET_12_STORES, demand_change_pct=0.0)
-            if eff_cities:
-                co16 = sim16["city_outcomes"][sim16["city_outcomes"]["city"].isin(eff_cities)]
-                fee_rec = float(co16["fee_delta_at_actual_vol"].sum())
-                st_cfg = _store_config_for_closures(min(2 * len(eff_cities), 4), eff_cities)
-                sim_c = _run_sim(new_fee=25.0, store_counts=st_cfg, demand_change_pct=0.0)
-                co_c = sim_c["city_outcomes"][sim_c["city_outcomes"]["city"].isin(eff_cities)]
-                store_save = float(co16["store_cost_total"].sum() - co_c["store_cost_total"].sum())
-                ctx_new = _sync_ctx(
-                    eff_cities=eff_cities, eff_period="Night", eff_scope=eff_scope, eff_wr=eff_wr,
-                    scenario_params={"new_fee": 25.0, "total_stores": sum(st_cfg.values()), "store_counts": st_cfg, "demand_change_pct": 0.0},
-                )
-                txt = (
-                    f"**Estimated 8-week savings for {', '.join(eff_cities)} (conditional, unchanged volume):**\n"
-                    f"- **Restoring ₹25 fee:** **{_fmt_inr(fee_rec)}** (only waiver-group orders add new revenue; control already paid ₹25)\n"
-                    f"- **If consolidating stores ({sum(st_cfg.values())} active total):** additional **{_fmt_inr(store_save)}** avoidable shift cost saving\n"
-                    f"- **Combined impact:** **{_fmt_inr(fee_rec + store_save)}**\n\n"
-                    "*Assumes zero demand loss; see scenario analysis for downside sensitivities.*"
-                )
-                return _resp(txt, "src/simulator.py", metric="cm_improvement", value=fee_rec + store_save,
-                             unit="INR", scope="simulation", filters_used=_format_scope_summary(ctx_new),
-                             calculation="fee_delta_at_actual_vol + avoidable_store_cost_savings",
-                             intent="follow_up", ctx_override=ctx_new)
-
-            s16, s12 = sim16["summary"], sim12["summary"]
-            ctx_new = _sync_ctx(
-                eff_cities=[], eff_period="Night", eff_scope=eff_scope, eff_wr=eff_wr,
-                scenario_params={"new_fee": 25.0, "total_stores": 12, "store_counts": TARGET_12_STORES, "demand_change_pct": 0.0},
-            )
-            txt = (
-                "**Estimated 8-week improvement (conditional, unchanged volume):**\n"
-                f"- **Restoring ₹25 fee only (16 stores):** **{_fmt_lakh(s16['recovered_fees_at_actual_vol'])}** "
-                "(waiver-group orders only; control already paid ₹25)\n"
-                f"- **Consolidating 16 → 12 stores only:** **{_fmt_lakh(s12['store_cost_savings'])}** (4 × 56 × ₹2,300)\n"
-                f"- **Both levers combined:** **{_fmt_lakh(s12['cm_improvement'])}** "
-                f"(from **{_fmt_lakh(s12['current_cm_total'])}** to **{_fmt_lakh(s12['simulated_cm_total'])}**)\n\n"
-                "*Conditional projection — actual savings depend on demand retention and whether shift costs are avoidable.*"
-            )
-            return _resp(
-                txt, "src/simulator.py", metric="cm_improvement", value=float(s12["cm_improvement"]),
-                unit="INR", scope="simulation", filters_used=_format_scope_summary(ctx_new),
-                calculation="recovered_fees_at_actual_vol + store_cost_savings",
-                intent="follow_up", ctx_override=ctx_new,
-            )
+            if prior_topic != "delivery_fee":
+                return _clarify("Which change should I evaluate for savings?")
+            return _fee_recovery()
 
         # 4) "Why?"
         if re.fullmatch(r"(?:why|how so)[.?!]*", ql):
             topic = prev_ctx.get("topic")
+            if topic == "metric":
+                rows = _apply_filters(delivered, scope, week_range, cities, store_id, hours, period, arm)
+                val, unit, fmt, formula = _compute_metric(rows, prev_ctx["metric"])
+                return _resp(f"{fmt} comes from {formula} across {len(rows):,} orders ({flt_desc}). "
+                             "This calculation alone cannot establish cause.", "data/processed/facts.csv",
+                             metric=prev_ctx["metric"], value=val, unit=unit, calculation=formula,
+                             filters_used=flt_desc, scope=scope, intent="follow_up")
+            if topic == "delivery_fee" and (not full_nights or not all_cities):
+                return _fee_recovery(recommend=True)
             if topic == "delivery_fee":
                 eff_freq = _get_experiment_effect(summary, "Night orders / assigned user")
                 eff_vcm = _get_experiment_effect(summary, "Night Variable CM / assigned user")
@@ -1578,7 +1747,10 @@ def answer_query(
             if prev_cities:
                 pair = list(dict.fromkeys(prev_cities + cities))
                 m_use = prev_ctx.get("metric") or "cm_per_order"
-                sub_cmp = _apply_filters(delivered, eff_scope, eff_wr, pair, None, None, eff_period, arm)
+                if prior_topic != "metric":
+                    return _clarify("Which historical metric should I compare?")
+                eff_period = period
+                sub_cmp = _apply_filters(delivered, eff_scope, eff_wr, pair, None, hours, eff_period, arm)
                 tbl = _agg_table(sub_cmp, "city", m_use)
                 ctx_new = _sync_ctx(eff_cities=pair, eff_period=eff_period, eff_scope=eff_scope, eff_wr=eff_wr, eff_metric=m_use)
                 return _resp(
@@ -1592,7 +1764,8 @@ def answer_query(
                 "clarification", scope="clarification", intent="clarification", clarification=True, ctx_override=prev_ctx,
             )
 
-        # 7) "What about <city>?"
+        if refinement and prior_topic == "delivery_fee" and (not full_nights or not cities):
+            return _fee_recovery()
         if re.search(r"\bwhat\s+about\b|\band\s+[a-z]+\??$|\bhow\s+about\b", ql) and cities:
             topic = prev_ctx.get("topic")
             if topic in ("delivery_fee", "scenario", "store_consolidation", "city_priority", "night_owl"):
@@ -1673,8 +1846,13 @@ def answer_query(
 
     if intent == "scenario":
         eff_cities, eff_period, eff_wr, eff_scope = _effective_filters("Night")
-        sp = prev_ctx.get("scenario_params") or {}
+        sp = prev_ctx["scenario_params"] if prior_topic == "scenario" else {}
+        if not full_nights and re.search(r"\bbreak[- ]?even\b", ql):
+            return _clarify("This break-even model covers full W9–W16 nights only. "
+                            "Would you like the full-period result?", "simulation_scope")
         if re.search(r"\bbreak[- ]?even\s+(?:demand\s+)?(?:decline|drop)\b|\bmax\s+demand\s+drop\b", ql):
+            if not all_cities:
+                return _clarify("The base demand threshold is company-wide. Show it?", "simulation_scope")
             s = summary["base_simulation"]
             ctx_new = _sync_ctx(topic="scenario", eff_cities=[], eff_period="Night", eff_scope="post", eff_wr=None,
                                 scenario_params=sp, eff_metric="breakeven_demand_drop_pct")
@@ -1698,19 +1876,26 @@ def answer_query(
                 "results/city_economics.csv", metric="breakeven_orders_per_sn", value=be_all, unit="orders/store-night",
                 scope="post", calculation="2300 / AVG(var_cm)", intent="scenario", ctx_override=ctx_new,
             )
-        fee_val = _extract_fee_sim(ql) if ("fee" in ql or "₹" in ql or "charge" in ql or "restore" in ql) else float(sp.get("new_fee", 25.0))
-        dem_val = _extract_demand_pct(ql)
+        fee_val = fee_input
+        if fee_val is None:
+            fee_val = sp.get("new_fee", 25.0)
+        dem_val = demand_input
         if dem_val is None:
             dem_val = float(sp.get("demand_change_pct", 0.0))
         n_close = _extract_closed_stores(ql)
+        if fee_input is None and demand_input is None and n_close is None and not refinement:
+            return _clarify("Specify a delivery fee, a demand percentage change or a store count.")
         if n_close is not None:
-            sc_cfg = _store_config_for_closures(n_close, cities if cities else None)
+            available = sp.get("store_counts", DEFAULT_16_STORES)
+            if n_close < 0 or n_close > sum(available[c] for c in (cities or canon_cities)):
+                return _clarify("Cannot close more night stores than are available.", "invalid_scenario")
+            sc_cfg = _store_config_for_closures(n_close, cities or None, available)
         elif sp.get("store_counts"):
             sc_cfg = dict(sp["store_counts"])
         else:
             sc_cfg = dict(DEFAULT_16_STORES)
         return _answer_scenario(
-            new_fee=fee_val if fee_val is not None else 25.0,
+            new_fee=fee_val,
             store_counts=sc_cfg,
             dem_pct=dem_val,
             eff_cities=eff_cities,
@@ -1738,7 +1923,18 @@ def answer_query(
         )
 
     # 4. Forecast intent
-    if re.search(r"\bforecast\b|\bnext\s*(?:4|four)\s*weeks?\b|\bpredict\b", ql) or (week_range is not None and week_range[0] >= 17):
+    if intent == "forecast":
+        cur_ctx = _empty_context()
+        cur_ctx.update(topic="forecast", period="Night", scope="forecast", week_range=(17, 20))
+        if not all_cities or store_id or hours is not None or period == "Day" or arm or date_range:
+            requested = ", ".join(cities) if not all_cities else "this selection"
+            return _resp(f"No verified forecast exists for {requested}. The validated forecast covers "
+                         "company-wide night orders only. Would you like to see it?", "forecast_scope",
+                         scope="forecast", intent="forecast", clarification=True,
+                         filters_used="Company-wide forecast available only")
+        if week_range and week_range[0] < 17:
+            return _clarify("Forecasts cover W17–W20 only.", "invalid_week")
+        cur_ctx["week_range"] = week_range or (17, 20)
         if forecast_df is not None and len(forecast_df) > 0:
             wk_df = forecast_df.groupby(["week_num", "week_label"], as_index=False)["orders"].sum()
             if week_range is not None and week_range[0] >= 17:
@@ -1749,7 +1945,7 @@ def answer_query(
                 f"**Forecast Night Demand ({wk_df['week_label'].iloc[0]}–{wk_df['week_label'].iloc[-1]}):** "
                 f"**{total:,.0f}** orders ({parts}) using `{summary['forecast']['best_model']}`.",
                 "results/forecast.csv", metric="forecast_orders", value=total, unit="orders",
-                scope="forecast", filters_used="All 4 cities, Night, forecast horizon",
+                scope="forecast", intent="forecast", filters_used=_format_scope_summary(cur_ctx),
                 calculation=f"4-origin rolling validated model: {summary['forecast']['best_model']}", table=wk_df.round(1),
             )
 
@@ -1829,45 +2025,18 @@ def answer_query(
             scope="post", filters_used=f"W9–W16 · {c_match} · Night", calculation="AVG(full_cm) and 2300 / AVG(var_cm)",
         )
 
-    # 7. Simulator intents
-    if re.search(r"\bbreak[- ]?even\s+(?:demand\s+)?(?:decline|drop)\b|\bmax\s+demand\s+drop\b", ql):
-        s = summary["base_simulation"]
-        return _resp(
-            f"Under the **Base scenario** (₹25 fee, 12 stores), night demand can fall by up to "
-            f"**{s['breakeven_max_demand_drop_pct']:.2f}%** before 8-week contribution turns negative.",
-            "src/simulator.py", metric="breakeven_demand_drop_pct", value=float(s["breakeven_max_demand_drop_pct"]),
-            unit="%", scope="simulation", calculation="100 * (1 - fixed_12 / var_cm_at_actual_vol)",
-        )
-    if re.search(r"\bbreak[- ]?even\b", ql):
-        pn = _apply_filters(delivered, "post", None, [], None, None, "Night", None)
-        var_cm = float(pn["var_cm"].mean())
-        be_all = 2300.0 / var_cm
-        return _resp(
-            f"**Night Store Break-Even Demand (₹2,300/store-night):** **{be_all:.1f} orders/store-night** at blended variable CM (**₹{var_cm:.2f}/order**).",
-            "results/city_economics.csv", metric="breakeven_orders_per_sn", value=be_all, unit="orders/store-night",
-            scope="post", calculation="2300 / AVG(var_cm)",
-        )
-    if ("fee" in ql and re.search(r"\bif\b|\bbecomes?\b|\bat\b|\bset\b|\bwhat happens\b", ql)) or _extract_demand_pct(ql) is not None:
-        fee = _extract_fee_sim(ql) if "fee" in ql else 25.0
-        dem = _extract_demand_pct(ql) or 0.0
-        res = simulate_night_economics(delivered, stores, new_fee=fee if fee is not None else 25.0, demand_change_pct=dem)
-        s = res["summary"]
-        return _resp(
-            f"Simulated 8-week night CM (**fee = ₹{s['new_fee']:.0f}**, **demand = {dem:+.0f}%**, **16 stores**): "
-            f"**₹{s['simulated_cm_total']:,.2f}** (vs current **₹{s['current_cm_total']:,.2f}**).",
-            "src/simulator.py", metric="simulated_cm_total", value=float(s["simulated_cm_total"]), unit="INR",
-            scope="simulation", table=res["city_outcomes"][["city", "active_stores", "simulated_cm_per_order", "simulated_cm_total"]].round(2),
-            calculation="Order-by-order fee delta (new_fee - actual_delivery_fee)",
-        )
 
     # 8. Experiment queries (MULTI-WEEK CUMULATIVE + CITY-SPECIFIC SUBGROUPS!)
     is_exp_q = (
         re.search(r"\bconversion\b|\bfrequency\b|\blift\b|\bexperiment\b|\bnovelty\b|\bdecay\b|\btreatment\s+effect\b", ql)
-        or (metric in ("var_cm_user", "full_cm_user"))
+        or (metric in ("var_cm_user", "full_cm_user", "conversion", "frequency"))
         or (re.search(r"\btreatment\b|\bfree[- ]delivery\b", ql) and re.search(r"\bcontrol\b", ql))
         or (cities and re.search(r"\bdid\s+free[- ]delivery\s+increase\b", ql))
     )
     if is_exp_q and customers is not None and exp is not None:
+        if store_id or hours is not None or date_range or period == "Day":
+            return _clarify("Night experiment comparisons support cities and whole weeks only. "
+                            "Choose a city or week range, or ask about the daytime halo.", "experiment_scope")
         if re.search(r"\bnovelty\b|\bdecay\b", ql):
             v = summary["experiment_validity"]
             return _resp(
@@ -1915,6 +2084,14 @@ def answer_query(
                 "data/processed/customers.csv + experiment_assignment.csv + facts.csv",
                 metric="conversion_by_city", scope="experiment_subgroup", table=tbl,
             )
+
+        cur_ctx.update(topic="experiment", period=period or "Night")
+        test_metric = outcome if outcome in effect_names else "frequency"
+        if full_nights and all_cities:
+            row = _get_experiment_effect(summary, effect_names[test_metric])
+            if row:
+                cur_ctx["last_statistical_result"] = dict(
+                    row, metric=test_metric, label=row["metric"], significant=row["p_value"] < .05)
 
         wr = week_range or (9, 16)
         res = _compute_experiment_slice(delivered, customers, exp, wr, cities, period or "Night")
@@ -1967,6 +2144,13 @@ def answer_query(
                 scope="experiment_subgroup" if res["is_subgroup"] else "experiment",
             )
 
+        if arm == "free_delivery" and metric == "frequency":
+            return _resp(
+                f"Treatment night frequency ({wr_lbl}{sub_tag}): {res['treat_freq']:.6f} orders/assigned user.",
+                "customers.csv + experiment_assignment.csv + facts.csv",
+                metric="frequency", value=res["treat_freq"], unit="orders/user",
+                scope="experiment_subgroup" if res["is_subgroup"] else "experiment",
+            )
         if arm == "control" and metric == "frequency":
             return _resp(
                 f"**Control night frequency ({wr_lbl}{sub_tag}):** **{res['ctrl_freq']:.6f}** orders/assigned user "

@@ -40,6 +40,11 @@ def _render_active_scope(ctx: dict | None) -> str:
         parts.append("Weeks: W9–W16")
     if ctx.get("period"):
         parts.append(f"Window: {ctx['period']}")
+    if ctx.get("date_range"):
+        parts.append(" to ".join(ctx["date_range"]))
+    for key in ("hour_label", "store_id", "arm"):
+        if ctx.get(key):
+            parts.append(ctx[key])
     sp = ctx.get("scenario_params") or {}
     if sp:
         sp_bits = []
@@ -62,7 +67,7 @@ def render(delivered: pd.DataFrame, stores: pd.DataFrame, summary: dict, active_
     fc_daily = pd.read_csv("results/forecast.csv")
     customers = load_customers()
     exp = load_experiment_assignment()
-    use_flt = st.checkbox("Use sidebar filters as default when question does not specify city/period", value=False)
+    use_flt = st.checkbox("Use sidebar filters as defaults for unspecified order filters", value=False)
 
     if "c_chat_history" not in st.session_state:
         st.session_state.c_chat_history = []
