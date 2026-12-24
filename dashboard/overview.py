@@ -14,6 +14,9 @@ def render(dff: pd.DataFrame, cm_col: str, summary: dict) -> None:
         """
         <div class="exec-banner">
             <div style="font-size:1.15rem;font-weight:700;color:#ffffff;">Executive Recommendation</div>
+            <div style="font-size:0.9rem;color:#ffffff;margin-top:4px;">
+                <b>Company-wide baseline (W9–W16).</b> Dashboard filters update the KPIs below. The figures in this recommendation stay fixed.
+            </div>
             <div style="font-size:0.9rem;color:#cbd5e1;margin-top:4px;">
                 <b>Keep Night Owl, end the blanket free-delivery waiver immediately, and consolidate Hyderabad &amp; Gurugram from 4 → 2 night stores.</b>
                 Current loss is <b>−₹6.32 L</b> (−₹21.52/order), driven by under-utilized stores and the ₹25 fee waiver — not broken variable economics.

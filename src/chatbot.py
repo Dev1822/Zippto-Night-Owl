@@ -153,6 +153,16 @@ def _load_csv_safe(filename: str) -> pd.DataFrame | None:
     return pd.read_csv(path)
 
 
+def _metric_label(metric: str) -> str:
+    return " ".join(word.upper() if word in ("aov", "gmv") else word.title()
+                    for word in metric.split("_"))
+
+
+def _p_label(p: float | None) -> str:
+    value = format_p_value(p)
+    return f"p {value}" if value.startswith("<") else f"p = {value}"
+
+
 def _fmt_inr(val: float | None, signed: bool = False) -> str:
     if val is None or not math.isfinite(val):
         return "N/A"
@@ -1226,8 +1236,9 @@ def answer_query(
         label = _format_scope_summary(ctx)
         msg = ("**Restore the ₹25 delivery fee** based on the company-wide night experiment. "
                "The selected orders show the mechanical fee change only.\n\n" if recommend else "")
-        msg += (f"**Incremental fee recovery for {label}** is **₹{recovery:,.2f}** "
-                f"({_fmt_lakh(recovery)}) across {len(rows):,} orders at unchanged demand. "
+        compact = f" ({_fmt_lakh(recovery)})" if abs(recovery) >= 100_000 else ""
+        msg += (f"**Incremental fee recovery for {label}** is **₹{recovery:,.2f}**{compact} "
+                f"across {len(rows):,} orders at unchanged demand. "
                 "Each order adds ₹25 less the fee already paid. Store counts stay unchanged.")
         if all_cities and full_nights and not recommend:
             base = summary["base_simulation"]
@@ -1266,22 +1277,22 @@ def answer_query(
                 "ci_low": eff_freq["ci_low"] if eff_freq else None,
                 "ci_high": eff_freq["ci_high"] if eff_freq else None,
                 "significant": bool(eff_freq and eff_freq["p_value"] < 0.05),
-                "business_impact": f"Variable CM/assigned user fell by {_fmt_inr(eff_vcm['diff'], signed=True)} (p = {format_p_value(eff_vcm['p_value'])})" if eff_vcm else "",
+                "business_impact": f"Variable CM/assigned user fell by {_fmt_inr(eff_vcm['diff'], signed=True)} ({_p_label(eff_vcm['p_value'])})" if eff_vcm else "",
             },
             eff_metric="delivery_fee",
         )
         w9_s = f"+{w9['lift_pct']:.1f}%" if w9 and w9.get("lift_pct") is not None else "N/A"
-        w16_s = f"{w16['lift_pct']:+.2f}% (p = {format_p_value(w16['p_value'])})" if w16 and w16.get("lift_pct") is not None else "N/A"
+        w16_s = f"{w16['lift_pct']:+.2f}% ({_p_label(w16['p_value'])})" if w16 and w16.get("lift_pct") is not None else "N/A"
         txt = (
             "**Direct answer:** **Restore the ₹25 delivery fee** (end the free-delivery waiver). "
             "Do **not** keep delivery free.\n\n"
             "**Supporting metrics (historical W9–W16, ITT):**\n"
             f"- Orders / assigned user: **{eff_freq['control']:.4f}** (control) vs **{eff_freq['treatment']:.4f}** (waiver) "
-            f"— **+{eff_freq['lift_pct']:.2f}%** lift (p = {format_p_value(eff_freq['p_value'])})\n"
+            f"— **+{eff_freq['lift_pct']:.2f}%** lift ({_p_label(eff_freq['p_value'])})\n"
             f"- Variable CM / assigned user: **{_fmt_inr(eff_vcm['control'])}** vs **{_fmt_inr(eff_vcm['treatment'])}** "
-            f"(**{_fmt_inr(eff_vcm['diff'], signed=True)}**, p = {format_p_value(eff_vcm['p_value'])})\n"
-            f"- Conversion diff: **{eff_conv['diff']:+.2f} pp** (p = {format_p_value(eff_conv['p_value'])}, not significant) · "
-            f"AOV diff: **{_fmt_inr(eff_aov['diff'], signed=True)}** (p = {format_p_value(eff_aov['p_value'])}, not significant)\n"
+            f"(**{_fmt_inr(eff_vcm['diff'], signed=True)}**, {_p_label(eff_vcm['p_value'])})\n"
+            f"- Conversion diff: **{eff_conv['diff']:+.2f} pp** ({_p_label(eff_conv['p_value'])}, not significant) · "
+            f"AOV diff: **{_fmt_inr(eff_aov['diff'], signed=True)}** ({_p_label(eff_aov['p_value'])}, not significant)\n"
             f"- Weekly lift faded from **{w9_s}** in W9 to **{w16_s}** in W16\n"
             f"- **Fee recovery alone (conditional, unchanged volume):** **{_fmt_lakh(s16['recovered_fees_at_actual_vol'])}** "
             "(only waiver-group orders add new revenue; control already paid ₹25).\n\n"
@@ -1469,8 +1480,8 @@ def answer_query(
                 "**Direct answer:** **No statistically significant evidence of a daytime halo effect** (nor cannibalization) from the free-delivery test.\n\n"
                 "**Supporting metrics (causal ITT, W9–W16):**\n"
                 f"- Post-launch day orders / assigned user: **{day_ord['control']:.3f}** (control) vs **{day_ord['treatment']:.3f}** (free delivery) "
-                f"— diff **{day_ord['diff']:+.3f}** (95% CI `[{day_ord['ci_low']:.3f}, {day_ord['ci_high']:.3f}]`, p = {format_p_value(day_ord['p_value'])})\n"
-                f"- Difference-in-Differences (post − pre day orders/user): **{did['diff']:+.4f}** (95% CI `[{did['ci_low']:.4f}, {did['ci_high']:.4f}]`, p = {format_p_value(did['p_value'])})\n\n"
+                f"— diff **{day_ord['diff']:+.3f}** (95% CI `[{day_ord['ci_low']:.3f}, {day_ord['ci_high']:.3f}]`, {_p_label(day_ord['p_value'])})\n"
+                f"- Difference-in-Differences (post − pre day orders/user): **{did['diff']:+.4f}** (95% CI `[{did['ci_low']:.4f}, {did['ci_high']:.4f}]`, {_p_label(did['p_value'])})\n\n"
                 "**Correlation vs causation:** Comparing night buyers vs day-only buyers is **observational** and confounded by self-selection; "
                 "use the randomized ITT / DiD estimate above for causal inference."
             )
@@ -1506,8 +1517,8 @@ def answer_query(
             "**Direct answer:** **Mixed evidence — high repeat among adopters, but the free-delivery habit effect faded.**\n\n"
             "**Supporting metrics (historical W9–W16):**\n"
             f"- Night repeat rate (2+ night orders among night buyers): **{rep:.2f}%** — shows strong engagement **among adopters** (not all assigned users).\n"
-            f"- Free-delivery lift decayed from **+{w9['lift_pct']:.1f}%** (W9) to **{w16['lift_pct']:+.2f}%** (W16, p = {format_p_value(w16['p_value'])}).\n"
-            f"- Late minus Early paired diff: **{val_info['late_minus_early_diff']*1000:.2f} orders / 1,000 users** (p = {format_p_value(val_info['late_minus_early_p'])}).\n\n"
+            f"- Free-delivery lift decayed from **+{w9['lift_pct']:.1f}%** (W9) to **{w16['lift_pct']:+.2f}%** (W16, {_p_label(w16['p_value'])}).\n"
+            f"- Late minus Early paired diff: **{val_info['late_minus_early_diff']*1000:.2f} orders / 1,000 users** ({_p_label(val_info['late_minus_early_p'])}).\n\n"
             "**Interpretation:** Do not confuse **orders per buyer** (conditional on adopting) with **orders per assigned customer** (ITT), "
             "and do not treat an 8-week repeat rate as proof of permanent causal habit."
         )
@@ -1570,12 +1581,12 @@ def answer_query(
         suffix = "%" if outcome == "conversion" else ""
         unit = "percentage points" if suffix else ("orders/user" if outcome == "frequency" else "INR")
         p = row["p_value"]
-        p_text = f"{p:.3f}" if p >= .001 else f"{p:.3g}"
+        p_text = f"p = {p:.3f}" if p >= .001 else _p_label(p)
         return _resp(
             f"**{verdict} at the 5% level** for {row['metric']} (W9–W16, all cities). "
             f"Control {row['control']:.2f}{suffix}, treatment {row['treatment']:.2f}{suffix}. "
             f"Difference {row['diff']:+.3f} {unit}, 95% CI [{row['ci_low']:+.3f}, "
-            f"{row['ci_high']:+.3f}] {unit}, p-value {p_text}. "
+            f"{row['ci_high']:+.3f}] {unit}, {p_text}. "
             "Statistical significance alone does not establish profitability.",
             "results/summary.json", metric=outcome, value=row["diff"], unit=unit,
             scope="experiment", filters_used=_format_scope_summary(cur_ctx),
@@ -1596,7 +1607,7 @@ def answer_query(
         if prior_topic == "experiment" and prev_ctx["last_statistical_result"] and re.search(r"\b(?:why|simpler|explain)\b", ql):
             sr = prev_ctx["last_statistical_result"]
             relation = "below" if sr["significant"] else "at or above"
-            return _resp(f"For {sr['label']}, the p-value ({format_p_value(sr['p_value'])}) is "
+            return _resp(f"For {sr['label']}, the p-value ({_p_label(sr['p_value'])}) is "
                          f"{relation} the 5% threshold. The test measures evidence of a difference. "
                          "Profitability also depends on margins and costs.", "results/summary.json",
                          scope="experiment", filters_used=_format_scope_summary(prev_ctx),
@@ -1639,7 +1650,7 @@ def answer_query(
                 biz = f"\n- **Business significance:** {sr['business_impact']}" if sr.get("business_impact") else ""
                 txt = (
                     f"**{sig_word}** (α = 0.05) for **{sr['label']}**:\n"
-                    f"- p-value: **{format_p_value(sr['p_value'])}** {ci_txt}{biz}\n\n"
+                    f"- **{_p_label(sr['p_value'])}** {ci_txt}{biz}\n\n"
                     "*Remember: statistical significance measures whether the difference is unlikely due to chance — not whether it is profitable.*"
                 )
                 return _resp(txt, "results/summary.json", metric=sr.get("metric"), value=float(sr["p_value"]),
@@ -1689,9 +1700,9 @@ def answer_query(
                 txt = (
                     "**Why restore the ₹25 delivery fee?**\n"
                     f"1. **Margin erosion outweighs volume lift:** Orders/assigned user rose **+{eff_freq['lift_pct']:.2f}%** "
-                    f"(p = {format_p_value(eff_freq['p_value'])}), but variable CM/assigned user fell **{_fmt_inr(eff_vcm['diff'], signed=True)}** "
-                    f"(from **{_fmt_inr(eff_vcm['control'])}** to **{_fmt_inr(eff_vcm['treatment'])}**, p = {format_p_value(eff_vcm['p_value'])}).\n"
-                    f"2. **Novelty faded:** Weekly lift dropped from **+{w9['lift_pct']:.1f}%** (W9) to **{w16['lift_pct']:+.2f}%** (W16, p = {format_p_value(w16['p_value'])}).\n"
+                    f"({_p_label(eff_freq['p_value'])}), but variable CM/assigned user fell **{_fmt_inr(eff_vcm['diff'], signed=True)}** "
+                    f"(from **{_fmt_inr(eff_vcm['control'])}** to **{_fmt_inr(eff_vcm['treatment'])}**, {_p_label(eff_vcm['p_value'])}).\n"
+                    f"2. **Novelty faded:** Weekly lift dropped from **+{w9['lift_pct']:.1f}%** (W9) to **{w16['lift_pct']:+.2f}%** (W16, {_p_label(w16['p_value'])}).\n"
                     "3. **No basket/conversion compensation:** AOV and conversion differences are not statistically significant."
                 )
                 return _resp(txt, "results/summary.json", metric="var_cm_user", value=float(eff_vcm["diff"]),
@@ -1754,7 +1765,7 @@ def answer_query(
                 tbl = _agg_table(sub_cmp, "city", m_use)
                 ctx_new = _sync_ctx(eff_cities=pair, eff_period=eff_period, eff_scope=eff_scope, eff_wr=eff_wr, eff_metric=m_use)
                 return _resp(
-                    f"Comparison of **{m_use.replace('_', ' ')}** across **{', '.join(pair)}** ({eff_period}):",
+                    f"Comparison of **{_metric_label(m_use)}** across **{', '.join(pair)}** ({eff_period}):",
                     "data/processed/facts.csv", metric=m_use, dimensions=["city"],
                     filters_used=_format_scope_summary(ctx_new), scope=eff_scope, table=tbl,
                     comparison={"dimension": "city", "entities": pair}, intent="follow_up", ctx_override=ctx_new,
@@ -1795,7 +1806,7 @@ def answer_query(
             val, unit, fmt, formula = _compute_metric(sub_c, m_use)
             ctx_new = _sync_ctx(eff_cities=cities, eff_period=eff_period, eff_scope=eff_scope, eff_wr=eff_wr, eff_metric=m_use)
             return _resp(
-                f"**{m_use.replace('_', ' ').title()}** for **{', '.join(cities)}** ({eff_period}): **{fmt}** ({len(sub_c):,} delivered orders).",
+                f"**{_metric_label(m_use)}** for **{', '.join(cities)}** ({eff_period}): **{fmt}** ({len(sub_c):,} delivered orders).",
                 "data/processed/facts.csv", metric=m_use, value=val, unit=unit,
                 filters_used=_format_scope_summary(ctx_new), scope=eff_scope, calculation=formula,
                 intent="follow_up", ctx_override=ctx_new,
@@ -1940,10 +1951,15 @@ def answer_query(
             if week_range is not None and week_range[0] >= 17:
                 wk_df = wk_df[wk_df["week_num"].between(*week_range)]
             total = float(wk_df["orders"].sum())
-            parts = ", ".join(f"{r.week_label}: **{r.orders:,.0f}**" for r in wk_df.itertuples())
+            horizon = wk_df["week_label"].iloc[0]
+            breakdown = ""
+            if len(wk_df) > 1:
+                horizon += f"–{wk_df['week_label'].iloc[-1]}"
+                parts = ", ".join(f"{r.week_label}: **{r.orders:,.0f}**" for r in wk_df.itertuples())
+                breakdown = f" ({parts})"
             return _resp(
-                f"**Forecast Night Demand ({wk_df['week_label'].iloc[0]}–{wk_df['week_label'].iloc[-1]}):** "
-                f"**{total:,.0f}** orders ({parts}) using `{summary['forecast']['best_model']}`.",
+                f"**Forecast Night Demand ({horizon}):** "
+                f"**{total:,.0f}** orders{breakdown} using `{summary['forecast']['best_model']}`.",
                 "results/forecast.csv", metric="forecast_orders", value=total, unit="orders",
                 scope="forecast", intent="forecast", filters_used=_format_scope_summary(cur_ctx),
                 calculation=f"4-origin rolling validated model: {summary['forecast']['best_model']}", table=wk_df.round(1),
@@ -1974,7 +1990,7 @@ def answer_query(
         else:
             chg_extra = " (% change suppressed for non-positive baseline)"
         return _resp(
-            f"**{m_use.replace('_', ' ').title()} Comparison:** **{l1}** = **{s1}** vs **{l2}** = **{s2}** "
+            f"**{_metric_label(m_use)} Comparison:** **{l1}** = **{s1}** vs **{l2}** = **{s2}** "
             f"(change: **{chg_str}{chg_extra}**).",
             "data/processed/facts.csv", metric=m_use, value=v1, unit=u1,
             scope="multi_period", filters_used=flt_desc, table=tbl,
@@ -1994,7 +2010,7 @@ def answer_query(
             {"period": "Post-Launch (W9-W16)", "value": v2, "formatted": s2, "orders": len(f2)},
         ])
         return _resp(
-            f"**Pre- vs Post-Launch ({m_use.replace('_', ' ')}):** Pre = **{s1}** vs Post = **{s2}**.",
+            f"**Pre- vs Post-Launch ({_metric_label(m_use)}):** Pre = **{s1}** vs Post = **{s2}**.",
             "data/processed/facts.csv", metric=m_use, value=v2, unit=u1,
             scope="multi_period", filters_used=flt_desc, table=tbl,
             comparison={"period_1": "W1-W8", "value_1": v1, "period_2": "W9-W16", "value_2": v2, "abs_diff": abs_diff},
@@ -2041,7 +2057,7 @@ def answer_query(
             v = summary["experiment_validity"]
             return _resp(
                 f"**Novelty Effect:** Paired Late (W13–16) minus Early (W9–12) change is "
-                f"**{v['late_minus_early_diff']*1000:.2f} orders / 1,000 users** (p = {format_p_value(v['late_minus_early_p'])}).",
+                f"**{v['late_minus_early_diff']*1000:.2f} orders / 1,000 users** ({_p_label(v['late_minus_early_p'])}).",
                 "results/experiment_weekly.csv", metric="late_minus_early_diff", value=float(v["late_minus_early_diff"]),
                 unit="orders/user", scope="experiment",
             )
@@ -2166,7 +2182,7 @@ def answer_query(
             f"Control **{res['ctrl_freq']:.6f}** ({res['ctrl_orders']:,}/{res['ctrl_users']:,}) vs "
             f"Free delivery **{res['treat_freq']:.6f}** ({res['treat_orders']:,}/{res['treat_users']:,}) — "
             f"lift **{lift_s}** (diff **{res['diff_freq']:+.6f}**, 95% CI `[{res['ci_low_freq']:.5f}, {res['ci_high_freq']:.5f}]`, "
-            f"p = {format_p_value(res['p_freq'])}).",
+            f"{_p_label(res['p_freq'])}).",
             "customers.csv + experiment_assignment.csv + facts.csv",
             metric="experiment_lift_pct", value=res["lift_freq_pct"], unit="%",
             scope="experiment_subgroup" if res["is_subgroup"] else "experiment",
@@ -2228,7 +2244,7 @@ def answer_query(
             top = tbl.iloc[0]
             label_top = f"Week {int(top[grp_col])}" if grp_col == "week_num" else (f"Hour {int(top[grp_col])}" if grp_col == "hour" else str(top[grp_col]))
             return _resp(
-                f"**{label_top}** has the **{'lowest / weakest' if asc else 'highest / best'} {metric.replace('_', ' ')}** "
+                f"**{label_top}** has the **{'lowest / weakest' if asc else 'highest / best'} {_metric_label(metric)}** "
                 f"for **{flt_desc}**: **{top['formatted']}** ({int(top['orders']):,} orders).",
                 "data/processed/facts.csv", metric=metric, value=float(top["value"]), unit=str(top["unit"]),
                 dimensions=[grp_col], filters_used=flt_desc, scope=scope,
@@ -2242,14 +2258,14 @@ def answer_query(
         if len(cities) >= 2:
             tbl = _agg_table(sub, "city", metric)
             return _resp(
-                f"Comparison of **{metric.replace('_', ' ')}** across **{', '.join(cities)}** ({flt_desc}):",
+                f"Comparison of **{_metric_label(metric)}** across **{', '.join(cities)}** ({flt_desc}):",
                 "data/processed/facts.csv", metric=metric, dimensions=["city"],
                 filters_used=flt_desc, scope=scope, table=tbl, comparison={"dimension": "city", "entities": cities},
             )
         if re.search(r"\bday\b", ql) and re.search(r"\bnight\b", ql):
             tbl = _agg_table(sub, "period", metric)
             return _resp(
-                f"**Day vs Night** comparison for **{metric.replace('_', ' ')}** ({flt_desc}):",
+                f"**Day vs Night** comparison for **{_metric_label(metric)}** ({flt_desc}):",
                 "data/processed/facts.csv", metric=metric, dimensions=["period"],
                 filters_used=flt_desc, scope=scope, table=tbl, comparison={"dimension": "period", "entities": ["Day", "Night"]},
             )
@@ -2260,7 +2276,7 @@ def answer_query(
         eff_wr=week_range, last_subject=metric, eff_metric=metric,
     )
     return _resp(
-        f"**{metric.replace('_', ' ').title()}** for **{flt_desc}**: **{fmt}** ({len(sub):,} delivered orders).",
+        f"**{_metric_label(metric)}** for **{flt_desc}**: **{fmt}** ({len(sub):,} delivered orders).",
         "data/processed/facts.csv", metric=metric, value=val, unit=unit,
         filters_used=flt_desc, scope=scope, calculation=formula, intent="metric", ctx_override=ctx_new,
     )
