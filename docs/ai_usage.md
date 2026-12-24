@@ -12,6 +12,14 @@ An earlier AI draft added ₹25 for every night delivery. Control customers alre
 
 The simulator in `src/simulator.py` subtracts the fee already collected on each order. The same calculation can be checked by grouping post-launch night deliveries by experiment group and inspecting fees and counts. The volume assumption is tested separately in `results/scenarios.csv`.
 
+## Rule-based Ask-the-Data chatbot
+
+The Ask-the-Data assistant (`src/chatbot.py`, `dashboard/chatbot.py`) is a **deterministic, offline rule-based engine** — it does **not** call any LLM or external API.
+
+- AI assisted with drafting the priority-ordered intent classifier, structured Streamlit session-state context memory, typo/synonym normalization, recommendation/scenario handlers, and automated conversation tests (`tests/test_chatbot_conversation.py`).
+- Every recommendation, scenario projection, and statistical interpretation reuses existing data files (`results/summary.json`, `results/city_economics.csv`, `results/store_economics.csv`, `results/customer_cohorts.csv`, `results/scenarios.csv`) and `src/simulator.py` rather than hardcoding financial results.
+- Automated tests verify intent disambiguation (e.g., `"Should we keep the delivery fee or not?"` vs `"What is the average control night delivery fee?"`), multi-turn filter inheritance/overrides, conditional vs historical labeling, and numerical agreement with the simulator.
+
 ## Other checks
 
 - An early calculation used the full discounted basket as revenue. The cost sheet specifies a 22% merchandise margin. A ₹500 basket with ₹50 off and a ₹20 fee gives ₹119 in revenue.
